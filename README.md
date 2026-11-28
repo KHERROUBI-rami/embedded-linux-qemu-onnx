@@ -63,9 +63,6 @@ Classification result
 - `tile_read_test.c`
   Test program for reading data from `/dev/tile`.
 
-- `ARC26_QEMU_AArch64_Benchmark_Validity_Report.pdf`
-  Measurement log and validity assessment for the QEMU AArch64 test session.
-
 ## Input format
 
 The input tile has the following format:
@@ -386,31 +383,10 @@ physical ARM64 hardware before they are made:
 - Thermal behavior and throttling
 - Physical sensor or DMA timing
 
-## Report contents
-
-The file `ARC26_QEMU_AArch64_Benchmark_Validity_Report.pdf` is a four-page
-measurement log prepared for the ARC'26 Student Track. It contains:
-
-- **Page 1:** Evaluation rule and the start of the master measurement table,
-  covering driver readiness, rootfs size, binary size, kernel module size,
-  and guest RAM.
-- **Page 2:** The remainder of the master table, covering `VmPeak`, `VmRSS`,
-  kernel read time, the 10-run latency series, the CPU split, the
-  classification output, and the power and thermal entry.
-- **Page 3:** Detailed explanations for driver initialization, storage
-  footprints, guest memory accounting, the early RSS snapshot, and kernel
-  read timing, each with a validity verdict.
-- **Page 4:** Detailed explanations for the 10-run latency series, including
-  the physical hardware boundary, and for the classification output and
-  probability distribution.
-
-Each metric in the PDF carries one of the three validity categories described
-above, so the report can be cited without overstating what QEMU can show.
-
 ## SSH access and telemetry notes
 
 Dropbear and ONNX Runtime telemetry are covered in the sections above.
-Neither affects the measurements in this report.
+Neither affects the measurements above.
 
 ## Third-party components
 
