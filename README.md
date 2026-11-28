@@ -302,18 +302,6 @@ raw tile
   -> image classification
 ```
 
-The tested sample was classified as:
-
-```text
-Highway
-```
-
-with a probability of:
-
-```text
-95.14%
-```
-
 ## Measured results (QEMU AArch64 session)
 
 The following measurements were collected during the QEMU AArch64 test
@@ -331,7 +319,7 @@ categories:
 - **Indicative Average Only:** host-dependent wall-clock and CPU timings
   under emulation.
 - **Requires Physical Hardware:** real wall-clock latency on a physical
-  ARM64 board (such as a Raspberry Pi or RP2350-based board), power
+  ARM64 board (such as a Raspberry Pi), power
   consumption, thermal behavior, and physical I/O timing.
 
 ### Results table
@@ -379,14 +367,14 @@ virtual buffer copy adds negligible overhead. It does not measure physical
 sensor or bus latency.
 
 **Inference latency.** Ten cold runs of `infer` took 0.87 to 0.96 s, with a
-mean of 0.904 s. Each run starts the process, loads ONNX Runtime, converts the
+mean of 0.904 s (904 ms). Each run starts the process, loads ONNX Runtime, converts the
 input, and runs inference. These figures are an emulated baseline and must not
 be reported as real hardware latency.
 
-**Classification output.** `infer` classified `highway.raw` as Highway with
-95.14% probability. The next most likely class was River at 0.69%. Model
-inference is deterministic over the input tensor, so this result holds
-regardless of QEMU timing.
+**Classification output.** The top prediction for `highway.raw` is the one
+shown in the results table above. The next most likely class was River at
+0.69%. Model inference is deterministic over the input tensor, so this
+result holds regardless of QEMU timing.
 
 ### Validity limits
 
