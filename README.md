@@ -1,104 +1,117 @@
 # ARM64 Embedded Multi-Modal ONNX Runtime Inference
 
-This project implements a zero-Python, C-based ARM64/AArch64 embedded edge-AI inference system running on a custom Linux 6.6 environment inside QEMU.
+A **zero-Python, C11-based edge-AI inference system** built from source for **64-bit ARM (`AArch64`)** running on a custom **Linux 6.6.0** environment inside QEMU.
 
-The system exposes two custom Linux kernel character devices—`/dev/tile` for multispectral satellite imagery and `/dev/frame` for aerial RGB frames—allowing a unified userspace C application (`infer`) to execute quantized INT8 models via the ONNX Runtime C API.
+By leveraging the Linux *"Everything is a File"* philosophy, the architecture separates raw sensor ingestion from neural network execution through two custom kernel character devices:
+* **`/dev/tile`** — Multispectral satellite tiles (`64 × 64 × 6`, `uint16`)
+* **`/dev/frame`** — Aerial RGB video frames (`320 × 320 × 3`, `uint8`)
+
+A single userspace C11 binary (`/usr/bin/infer`, `72 KB`) reads these devices and runs statically quantized **INT8** models using the native **ONNX Runtime C API (`v1.29.0`)**.
 
 ---
 
-## System Architecture & Pipelines
+## Key Highlights at a Glance
+
+* **Zero Python Overhead:** Pure C11 userspace executable (`72 KB`) dynamically linked to `libonnxruntime.so.1.29.0` (`25 MB`, `ORT_API_VERSION 29`).
+* **Compact Root Filesystem:** Custom `rootfs.img` (`268 MB` / `256 MiB` image capacity) with only **`91.35 MiB` (`35.68%`)** actual used space.
+* **Low Memory Footprint:** `36 MB` idle RAM; peak resident memory (`VmHWM`) of **`170.9 MB`** for classification and **`188.6 MB`** for object detection (leaving `> 718 MB` free).
+* **Verified INT8 Fidelity:**
+  * **EuroSAT Classifier:** **`96.74%`** Top-1 accuracy (`3.57 MiB` INT8 vs. `97.74%` FP32 across `2,700` unseen tiles).
+  * **VisDrone Detector:** **`94.20%`** Agreement F1 and **`95.69%`** mean matched IoU (`5.32 MiB` INT8 vs. `12 MB` FP32 @ `320×320`).
+
+---
+
+## System Architecture
 
 ```text
   [Multispectral Tile]                     [Aerial RGB Frame]
    data/highway.raw                       objectdetection/test_det.raw
-          |                                           |
-          v                                           v
+          │                                           │
+          ▼                                           ▼
       /dev/tile                                   /dev/frame
    (49,152 bytes)                              (307,200 bytes)
-          |                                           |
-          v                                           v
+          │                                           │
+          ▼                                           ▼
      tile_drv.ko                                 frame_drv.ko
-          \                                           /
-           +--------------------+--------------------+
-                                |
-                                v
+          └─────────────────────┬─────────────────────┘
+                                │
+                                ▼
                    infer [classify | detect]
-                    (Userspace C11 Binary)
-                                |
-          +---------------------+---------------------+
-          |                                           |
-          v                                           v
- HWC uint16 -> NCHW float32                  HWC uint8 -> NCHW float32
-   Normalize (/ 10000.0)                       Normalize (/ 255.0)
-          |                                           |
-          v                                           v
+                 (Userspace C11 Binary, 72 KB)
+                                │
+          ┌─────────────────────┴─────────────────────┐
+          │                                           │
+          ▼                                           ▼
+ HWC uint16 → NCHW float32                  HWC uint8 → NCHW float32
+   Normalize (/ 10000.0f)                      Normalize (/ 255.0f)
+          │                                           │
+          ▼                                           ▼
  model_int8_static.onnx            yolov8n_visdrone_320_static_int8.onnx
     [1, 6, 64, 64]                             [1, 3, 320, 320]
-          |                                           |
-          v                                           v
+          │                                           │
+          ▼                                           ▼
   Softmax (10 Classes)                 Box Decode + Confidence + NMS
-          |                                           |
-          v                                           v
+          │                                           │
+          ▼                                           ▼
  Land-Use Classification               Bounding Boxes, Classes & Scores
 ```
 
 ---
 
-## Project Components
+## Repository Structure
 
-* `driver/tile/tile_drv.c` & `driver/tile/Kbuild` — Out-of-tree Linux kernel character driver exposing `/dev/tile` (49,152-byte kernel buffer).
-* `driver/frame/frame_drv.c` & `driver/frame/Kbuild` — Out-of-tree Linux kernel character driver exposing `/dev/frame` (307,200-byte `vmalloc` kernel buffer).
-* `infer.c` — Unified userspace inference engine supporting dual execution modes (`infer classify` and `infer detect`), HWC-to-NCHW tensor transposition, normalization, ONNX Runtime C API execution, Softmax, and Non-Maximum Suppression (NMS).
-* `data/highway.raw` — Multispectral test tile (`64 × 64 × 6`, `uint16`).
-* `objectdetection/` — YOLOv8n VisDrone ONNX models (`FP32` and static `INT8`), static quantization scripts (`export_static_int8.py`), raw frame generator (`make_test_raw.py`), and test input (`test_det.raw`).
-* `mkimg.sh` — Script used to populate and pack the ext4 `rootfs.img`.
-* `run.sh` — Script used to boot the ARM64 Linux kernel and root filesystem in QEMU.
-* `ai/` — Helper scripts for model inspection, quantization, and preprocessing validation.
-* `preprocess_test.c` & `tile_read_test.c` — Standalone validation utilities for preprocessing and device I/O.
+### Kernel Drivers & Core Application
+* **`driver/tile/`** — Out-of-tree character driver (`tile_drv.ko`, `7.3 KB`) exposing `/dev/tile` (`49,152`-byte mutex-guarded buffer).
+* **`driver/frame/`** — Out-of-tree character driver (`frame_drv.ko`, `40.1 KB`) exposing `/dev/frame` (`307,200`-byte `vmalloc` mutex-guarded buffer).
+* **`infer.c`** — Unified C11 inference binary (`72 KB`) supporting `classify` and `detect` modes, HWC-to-NCHW layout conversion, normalization, ONNX Runtime execution, Softmax, and Greedy NMS.
+
+### Models, Data & Build Scripts
+* **`objectdetection/`** — YOLOv8n VisDrone ONNX models (`FP32` `12 MB`, `INT8` `5.32 MiB`), quantization scripts (`export_static_int8.py`), and sample input (`test_det.raw`).
+* **`data/highway.raw`** — Sample multispectral test tile (`64 × 64 × 6`, `uint16`, `49,152 bytes`).
+* **`ai/`** — Model inspection, calibration, and preprocessing validation utilities.
+* **`mkimg.sh` & `run.sh`** — Host scripts to pack `rootfs.img` and boot the ARM64 kernel inside QEMU.
+* **`preprocess_test.c` & `tile_read_test.c`** — Standalone C test utilities for device I/O and tensor preprocessing.
 
 ---
 
-## Input & Model Specifications
+## Model & Pipeline Specifications
 
-### 1. Multispectral Land-Use Classification (`infer classify`)
+### 1. Multispectral Land-Cover Classification (`infer classify`)
 
-| Parameter | Specification |
+* **Backbone & Dataset:** Modified `MobileNetV3-Large` trained on **EuroSAT** (`27,000` Sentinel-2 patches across `6` spectral bands: `B2, B3, B4, B8, B11, B12`).
+* **Model Artifact:** `/models/model_int8_static.onnx` — **`3.57 MiB`** (`3,739,189 bytes`, `3.47×` smaller than `12.40 MB` FP32).
+* **Holdout Accuracy:** **`96.74%`** Top-1 (`INT8`) vs. **`97.74%`** (`FP32`) on `2,700` unseen test tiles (`-1.00%` delta).
+
+| Pipeline Stage | Details |
 | :--- | :--- |
-| **Device Node** | `/dev/tile` (`tile_drv.ko`) |
-| **Raw Input Layout** | `64 × 64 × 6` (`HWC`, `uint16`, `49,152 bytes`) |
+| **Input Device** | `/dev/tile` (`49,152 bytes`, `64 × 64 × 6`, `HWC`, `uint16`) |
 | **Test File SHA-256** | `1ff270e57b3e40c6fcd75b1ec48a22a161315fc97f393b085165e953e476325d` |
-| **Model File** | `model_int8_static.onnx` (`3.6 MB`, Static INT8) |
-| **Input Tensor Shape** | `[1, 6, 64, 64]` (`NCHW`, `float32`) |
-| **Normalization** | `raw_value / 10000.0` |
+| **Tensor & Normalization** | `[1, 6, 64, 64]` (`NCHW`, `float32`), scaled via `raw_value / 10000.0f` |
 | **Output Classes (10)** | `AnnualCrop`, `Forest`, `HerbaceousVegetation`, `Highway`, `Industrial`, `Pasture`, `PermanentCrop`, `Residential`, `River`, `SeaLake` |
+
+---
 
 ### 2. Aerial Object Detection (`infer detect`)
 
-| Parameter | Specification |
+* **Backbone & Dataset:** `YOLOv8n` exported at `320×320` resolution (`2,100` spatial anchors, `75%` fewer than `640×640`) trained on **VisDrone2019-DET**.
+* **Model Artifact:** `/models/yolov8n_visdrone_320_static_int8.onnx` — **`5.32 MiB`** (`5,581,675 bytes`, `2.26×` smaller than `12 MB` FP32).
+* **Quantization Agreement:** **`94.20%`** Agreement F1 (`95.67%` Precision, `92.77%` Recall) and **`95.69%`** mean matched box IoU vs. FP32 @ `320×320` (`conf >= 0.25`, `100` MD5-unseen images).
+
+| Pipeline Stage | Details |
 | :--- | :--- |
-| **Device Node** | `/dev/frame` (`frame_drv.ko`) |
-| **Raw Input Layout** | `320 × 320 × 3` (`HWC`, `uint8`, `307,200 bytes`) |
-| **Model File** | `yolov8n_visdrone_320_static_int8.onnx` (`5.3 MB`, quantized from `12 MB` FP32) |
-| **Input Tensor Shape** | `[1, 3, 320, 320]` (`NCHW`, `float32`) |
-| **Normalization** | `raw_value / 255.0` |
-| **Output Tensor Shape** | `[1, 14, 2100]` (`4` box coordinates + `10` class scores across `2,100` anchors) |
-| **Post-Processing** | Confidence threshold (`>= 0.45`) + Greedy Non-Maximum Suppression (`IoU > 0.45`) |
+| **Input Device** | `/dev/frame` (`307,200 bytes`, `320 × 320 × 3`, `HWC`, `uint8`) |
+| **Tensor & Normalization** | `[1, 3, 320, 320]` (`NCHW`, `float32`), scaled via `raw_value / 255.0f` |
+| **Output & Post-Processing** | `[1, 14, 2100]` decoded with production threshold `conf >= 0.45` + class-aware Greedy NMS (`IoU > 0.45`) |
 | **Output Classes (10)** | `pedestrian`, `people`, `bicycle`, `car`, `van`, `truck`, `tricycle`, `awning-tricycle`, `bus`, `motor` |
 
 ---
 
-## Building the Kernel Modules & Userspace Application
+## Quick Start: Build & Run
 
-### Kernel Drivers (`Linux 6.6` AArch64)
-
-Both `tile_drv.ko` and `frame_drv.ko` are built out-of-tree against the target ARM64 Linux 6.6 kernel source tree (`ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-`). Compiled artifacts (`*.ko`, `*.o`, `*.cmd`, `Module.symvers`, `modules.order`) are excluded from Git.
-
-### Userspace Inference Binary (`infer`)
-
-Cross-compile `infer.c` against the AArch64 ONNX Runtime 1.29.0 headers and shared library:
+### 1. Cross-Compile `infer` for AArch64
 
 ```bash
-aarch64-linux-gnu-gcc -O2 -Wall -Wextra infer.c \
+aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra infer.c \
   -Ionnxruntime-arm64/include \
   -Lonnxruntime-arm64/lib \
   -lonnxruntime -lm \
@@ -106,44 +119,55 @@ aarch64-linux-gnu-gcc -O2 -Wall -Wextra infer.c \
   -o infer
 ```
 
-Verify the target binary architecture:
+Verify the compiled binary (`72 KB` AArch64 ELF):
 
 ```bash
-file infer
-# Expected: ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV), dynamically linked
+file infer && ls -lh infer
 ```
 
----
+### 2. Boot QEMU and Run Inference
 
-## Running Inside QEMU
-
-Start the emulated ARM64 target from the host:
+Start the virtual machine from the host:
 
 ```bash
 ./run.sh
 ```
 
-Inside the QEMU guest shell, load the drivers, feed the raw sensor buffers, and execute inference:
+Inside the QEMU guest shell:
 
 ```sh
 export ORT_DISABLE_TELEMETRY=1
 
-# 1. Load kernel modules (if not auto-loaded in /etc/init.d/rcS)
+# Load kernel character drivers (if not auto-loaded at boot)
 insmod /lib/modules/tile_drv.ko
 insmod /lib/modules/frame_drv.ko
 
-# 2. Run Object Detection (YOLOv8n INT8)
+# Run aerial object detection
 cat /data/test_det.raw > /dev/frame
 infer detect
 
-# 3. Run Multispectral Classification (INT8)
+# Run multispectral land-cover classification
 cat /data/highway.raw > /dev/tile
 infer classify
 ```
 
-### Verified Execution Output
+### 3. Live Deployment & Streaming over SSH (Dropbear)
 
-**Object Detection (`infer detect`):**
+With QEMU port forwarding enabled (`hostfwd=tcp::2222-:22`):
+
+```bash
+# Push a newly compiled binary without rebuilding rootfs.img
+cat infer | ssh -p 2222 root@localhost "cat > /usr/bin/infer && chmod +x /usr/bin/infer"
+
+# Stream a raw frame directly into /dev/frame and run detection
+cat objectdetection/test_det.raw | ssh -p 2222 root@localhost "cat > /dev/frame && infer detect"
+```
+
+---
+
+## Sample Verified Outputs
+
+### Object Detection (`infer detect` on `test_det.raw`)
 
 ```text
 Detections (conf >= 0.45, after NMS): 6
@@ -155,7 +179,7 @@ Detections (conf >= 0.45, after NMS): 6
 - car             | conf=0.48 | box=(103.4, 91.6, 125.4, 104.3)
 ```
 
-**Multispectral Classification (`infer classify`):**
+### Multispectral Classification (`infer classify` sample)
 
 ```text
 Prediction: SeaLake (91.41%)
@@ -172,94 +196,65 @@ All probabilities:
   SeaLake                  91.41%
 ```
 
-*(Note: Without `ORT_DISABLE_TELEMETRY=1`, ONNX Runtime prints a benign warning regarding missing CA certificates for HTTPS telemetry; this does not affect local inference.)*
+*(Note: Feeding `data/highway.raw` independently predicts `Highway` as the Top-1 class. Setting `ORT_DISABLE_TELEMETRY=1` suppresses harmless ONNX Runtime HTTPS CA certificate warnings during offline execution.)*
 
 ---
 
-## SSH Access & Live Streaming with Dropbear
+## Why QEMU Instead of Simulation or Renode?
 
-The root filesystem includes **Dropbear 2024.85** (`dropbear` server and `dbclient` client). Once `dropbear` is running inside QEMU with host port forwarding configured in `run.sh` (`hostfwd=tcp::2222-:22`):
-
-```bash
-# Interactive SSH session from host
-ssh -p 2222 root@localhost
-
-# Deploy updated binary without rebuilding rootfs.img
-cat infer | ssh -p 2222 root@localhost "cat > /usr/bin/infer && chmod +x /usr/bin/infer"
-
-# Stream a raw frame directly into /dev/frame and trigger inference remotely
-cat objectdetection/test_det.raw | ssh -p 2222 root@localhost "cat > /dev/frame && infer detect"
-```
-
----
-
-## Emulation Architecture: Why QEMU Over Simulation or Renode
-
-| Approach / Tool | Execution Mechanism | Role in This Project |
+| Approach | Mechanism | Suitability for This Stack |
 | :--- | :--- | :--- |
-| **Simulation** | High-level mathematical/behavioral modeling of hardware without running real target OS binaries. | Not used for target runtime; unsuitable for validating real Linux kernel drivers or AArch64 ELF binaries. |
-| **Renode** | Functional peripheral and multi-node SoC framework (strongest on bare-metal/RTOS Cortex-M/RISC-V). | Not selected; lacks the mature SMP AArch64 + MMU + Linux 6.6 + heavy SIMD (`asimd`/NEON) throughput needed for ONNX Runtime. |
-| **QEMU (`qemu-system-aarch64`)** | Dynamic Binary Translation (TCG) emulating full ARMv8-A CPU, MMU, GIC, and VirtIO peripherals. | **Selected**; executes unmodified Linux 6.6 kernel modules, glibc/BusyBox userspace, and ONNX Runtime ARM64 NEON kernels. |
+| **RTL / Cycle Simulation** | Gate-level hardware modeling (`10 Hz – 10 kHz`). | Too slow for practical Linux 6.6 boot and neural network iteration. |
+| **Renode** | Functional SoC framework tailored to Cortex-M / RISC-V bare-metal & RTOS. | Lacks mature 64-bit ARMv8-A MMU + GICv3 + Linux 6.6 + heavy `ASIMD` throughput for ONNX Runtime. |
+| **QEMU (`qemu-system-aarch64`)** | Dynamic Binary Translation (TCG) emulating full ARMv8-A CPU, MMU, GICv3, and VirtIO. | **Selected** — runs unmodified Linux 6.6.0 modules and ARM64 NEON ONNX Runtime kernels in seconds. |
 
 ---
 
-## Measured Benchmarks & Engineering Validity (QEMU AArch64)
+## Benchmarks & Engineering Validity
 
-Measurements were collected on **2026-12-01** inside `qemu-system-aarch64` (`Linux 6.6.0 #1 SMP PREEMPT aarch64`, single vCPU `BogoMIPS: 125.00`, features: `fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid`, `1024 MB` configured guest RAM).
+All measurements were collected inside `qemu-system-aarch64` (`Linux 6.6.0 #1 SMP PREEMPT aarch64`, `1 vCPU`, `BogoMIPS: 125.00`, `1,024 MB` configured RAM / `907 MB` visible).
 
-### Methodological Validity Classification
+> **How to Interpret These Metrics:**
+> * **Hardware-Invariant (Decision-Grade):** Model accuracy/agreement, storage sizes, peak resident memory (`VmHWM`), and page-fault behavior transfer directly to physical ARM64 hardware.
+> * **Emulated Baseline Only:** Wall-clock latency and `FPS` reflect single-vCPU QEMU TCG translation (including process startup and `CreateSession()`), useful for relative comparison (`classify` vs. `detect`) rather than physical hardware SLAs.
 
-Because QEMU uses host-dependent dynamic binary translation rather than cycle-accurate silicon modeling, every metric is categorized into one of three engineering tiers:
+### 1. Storage & Memory Footprint
 
-1. **Adoptable / Decision-Grade:** Deterministic model outputs, storage footprints, peak physical RAM (`Maximum RSS`), and kernel driver behavior. Valid for deployment sizing and functional sign-off.
-2. **Indicative Average Only:** Emulated wall-clock latency, CPU utilization, and throughput (`FPS`). Valid for relative comparisons (`classify` vs. `detect`) under identical QEMU conditions, **not** as real-time hardware guarantees.
-3. **Requires Physical Hardware:** True wall-clock latency, DMA/sensor bus timing, power draw (mW), and thermal throttling—must be measured on physical ARM64 silicon (e.g., Raspberry Pi, NVIDIA Jetson, or NXP i.MX8).
-
-### 1. Storage & Memory Footprint (Adoptable / Decision-Grade)
-
-| Resource Metric | Measured Value | Notes / Headroom |
+| Component / Resource | Verified Measurement | Notes |
 | :--- | :--- | :--- |
-| **Root Filesystem (`/` on `/dev/root`)** | `65.3 MB` used / `229.9 MB` total | **`147.8 MB` (`69%`) free space**; Python-free image |
-| **`/usr/lib` (ONNX Runtime + glibc)** | `46.0 MB` | `70.4%` of total used disk footprint |
-| **`/models` (Both INT8 ONNX Models)** | `8.9 MB` (`3.6 MB` + `5.3 MB`) | `13.6%` of total used disk footprint |
-| **`/data` (Test Input Buffers)** | `349.0 KB` | `highway.raw` (`48 KB`) + `test_det.raw` (`300 KB`) |
-| **`/lib/modules` (Kernel Drivers)** | `50.0 KB` | `frame_drv.ko` (`40.1 KB`) + `tile_drv.ko` (`7.3 KB`) |
-| **`/usr/bin/infer` (Unified Binary)** | `23.0 KB` (disk) / `70.1 KB` (apparent) | Single C executable handling both pipelines |
-| **Guest RAM at Idle (`free -m`)** | `36 MB` used / `907 MB` visible | **`818 MB` available** (`0` swap) |
-| **Peak RSS — Classification (`busybox time -v`)** | `175,024 KB` (`170.9 MB`) | Leaves **`> 645 MB` free RAM** during execution |
-| **Peak RSS — Object Detection (`busybox time -v`)** | `193,152 KB` (`188.6 MB`) | Only **`+10.4%` (`+17.7 MB`)** overhead over classification |
+| **`rootfs.img` Total Capacity** | **`268 MB`** (`256 MiB`) | `262,144` 1K-blocks (`dumpe2fs` verified) |
+| **Actual Used Filesystem Space** | **`91.35 MiB`** (**`35.68%`**) | `164.65 MiB` (`64.32%`) free; zero Python runtime |
+| **`libonnxruntime.so.1.29.0`** | **`25 MB`** | Native AArch64 shared library (`ORT_API_VERSION 29`) |
+| **EuroSAT INT8 Model** | **`3.57 MiB`** (`3,739,189 B`) | `3.47×` smaller than `12.40 MB` FP32 |
+| **YOLOv8n INT8 Model** | **`5.32 MiB`** (`5,581,675 B`) | `2.26×` smaller than `12 MB` FP32 |
+| **Kernel Drivers (`/lib/modules`)** | **`47.4 KB`** | `frame_drv.ko` (`40.1 KB`) + `tile_drv.ko` (`7.3 KB`) |
+| **Unified Binary (`/usr/bin/infer`)** | **`72 KB`** | Single C11 ELF executable |
+| **Idle Guest RAM** | **`36 MB`** used / `907 MB` visible | `0` swap |
+| **Peak RSS (`VmHWM`) — Classify** | **`170.9 MB`** (`175,024 KB`) | `8` major ELF faults; `> 718 MB` free RAM |
+| **Peak RSS (`VmHWM`) — Detect** | **`188.6 MB`** (`193,152 KB`) | `8` major ELF faults; `+17.7 MB` over classify |
 
-### 2. Execution Latency & Throughput Comparison (Indicative Average Only)
+### 2. Emulated Execution Timing (`QEMU Single-vCPU`)
 
-*Note: All timings below represent **cold-process end-to-end execution** (process spawn + `libonnxruntime.so` dynamic linking + model graph initialization + driver `read()` + HWC-to-NCHW preprocessing + `Run()` + post-processing).*
-
-| Metric | Classification (`infer classify`) | Object Detection (`infer detect`) | Relative Comparison |
+| Metric | Classification (`infer classify`) | Object Detection (`infer detect`) | Notes |
 | :--- | :--- | :--- | :--- |
-| **Cold Run (`time`)** | `0.90 s` (`user: 0.76s`, `sys: 0.10s`) | `3.81 s` (`user: 3.60s`, `sys: 0.13s`) | `4.23×` slower |
-| **Warm Page-Cache Run (`time`)** | `0.88 s` (`user: 0.71s`, `sys: 0.14s`) | `3.79 s` (`user: 3.60s`, `sys: 0.11s`) | Stable after first disk read |
-| **Profiled Run (`busybox time -v`)** | `0.89 s` (`96%` CPU, `8` major faults) | `3.92 s` (`97%` CPU, `8` major faults) | Compute-bound (`user` > `94%`) |
-| **10-Run Total (`for i in 1..10`)** | `8.66 s` (`user: 7.28s`, `sys: 1.04s`) | `38.47 s` (`user: 36.52s`, `sys: 1.20s`) | Consistent across repeated runs |
-| **Mean End-to-End Latency** | **`866 ms`** | **`3,847 ms`** | `4.44×` (`25×` more pixels + NMS) |
-| **Emulated Throughput** | **`1.15 FPS`** | **`0.26 FPS`** | Single-threaded QEMU TCG baseline |
+| **Cold / Warm Run (`time`)** | `0.90 s` / `0.88 s` | `3.81 s` / `3.79 s` | Page cache removes disk jitter |
+| **CPU Split (`busybox time -v`)** | `89.3%` user / `10.7%` sys | `96.6%` user / `3.4%` sys | Compute-bound `ASIMD` execution |
+| **10-Run Mean Latency** | **`866 ms`** (`1.15 FPS`) | **`3,847 ms`** (`0.26 FPS`) | Includes `CreateSession()` per CLI call |
 
 ---
 
-## Build Dependencies & Excluded Artifacts
+## Security Posture & Roadmap
 
-```text
-Linux Kernel:       6.6.0 (AArch64)
-BusyBox:            1.36.1
-Dropbear:           2024.85
-ONNX Runtime:       1.29.0 (ARM64)
-Target ISA:         ARM64 / AArch64 (FP + ASIMD/NEON)
-Emulator:           QEMU (qemu-system-aarch64)
-```
-
-Generated build artifacts (`rootfs.img`, compiled kernel images, `*.ko`, `*.o`, `*.cmd`, downloaded toolchains/archives, and extracted upstream source trees) are intentionally excluded from Git and recreated via the build scripts.
+* **Current Setup:** Device nodes `/dev/tile` and `/dev/frame` use `0666` (`rw-rw-rw-`) permissions to simplify userspace testing inside QEMU, and `infer` runs as a one-shot CLI process.
+* **Next Engineering Steps:**
+  1. Restrict device permissions to `0660` (`rw-rw----`) for `root` and an authorized sensor group, enforce key-only SSH, and verify model artifacts via `SHA-256`.
+  2. Evaluate ground-truth `mAP@0.5` and lower-tail IoU percentiles (`Min IoU` / `p5`) across the full 548-image VisDrone validation set.
+  3. Refactor `infer.c` into a persistent daemon separating one-time `CreateSession()` initialization from sequential `Run()` inference loops on physical AArch64 hardware.
 
 ---
 
-## Third-Party Components & AI Assistance Disclosure
+## Dependencies & Disclosures
 
-* **Third-Party Licenses:** Linux, BusyBox, Dropbear, QEMU, ONNX Runtime, pretrained/quantized model weights, and remote-sensing/aerial datasets remain subject to their respective upstream licenses. The repository license applies solely to original project source files.
-* **AI Assistance Disclosure:** Portions of the userspace C inference implementation, quantization scripts, cross-compilation workflows, debugging steps, and technical documentation were developed or refined with assistance from an AI coding collaborator. All code, kernel modules, and benchmarks were reviewed, compiled, integrated, and empirically verified by the project author in QEMU.
+* **Core Stack:** Linux Kernel `6.6.0` (`AArch64`), BusyBox `1.36.1`, Dropbear `2024.85`, ONNX Runtime `1.29.0` (`ORT_API_VERSION 29`), QEMU (`qemu-system-aarch64`).
+* **Excluded Build Artifacts:** `rootfs.img`, compiled kernel images, `*.ko`, `*.o`, `*.cmd`, and extracted upstream source trees are excluded from Git and regenerated via build scripts.
+* **Third-Party & AI Assistance Disclosure:** Upstream dependencies, model weights, and datasets remain under their respective licenses. Portions of the C11 code, quantization workflows, and documentation were refined with an AI coding collaborator and verified empirically by the author.
